@@ -292,7 +292,12 @@ pub fn backward_raw(loss: tensor::Tensor, n_params: int) -> [[f64]] is
     let mut acc: [[f64]] = []
     let mut i: int = 0
     while i < n_params is
-        acc.push([])
+        ;; NOT `acc.push([])`: pushing a bare `[]` literal into a nested array makes the native backend box the
+        ;; literal as a 1-byte object (hs::pack<EmptyArr>) instead of an array header, so `.len()` later reads
+        ;; whatever bytes follow it on the heap. That is what corrupted memory for gradients of a few hundred
+        ;; values and up. A typed variable gets a real, empty HshArray.
+        let slot: [f64] = []
+        acc.push(slot)
         i += 1
     end
     return backprop(loss, [1.0], acc)
