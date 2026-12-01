@@ -1,0 +1,176 @@
+using "2026"
+
+;; ══════════════════════════════════════════════════════════════════════════
+;;  BetterAI · embed
+;;
+;;  Dense text embeddings with no model file and no network: hashed features
+;;  (see `text`) weighted by a *bucket-level IDF* learned from your corpus,
+;;  then L2-normalised. Cosine similarity of two embeddings approximates
+;;  lexical + sub-word similarity, which is exactly what is needed for
+;;  retrieval (RAG), de-duplication and nearest-neighbour search when a real
+;;  neural embedding model (e.g. Ollama's `nomic-embed-text`) is unavailable.
+;;
+;;      let e = embed::fit(chunks, 512)                 ;; learn IDF from the corpus
+;;      let m = embed::encode_all(e, chunks)            ;; Tensor [n, 512]
+;;      let s = embed::similarities(e, "pytanie", m)    ;; [f64] — one score per chunk
+;;      let best = embed::top_k(s, 3)                   ;; indices, best first
+;; ══════════════════════════════════════════════════════════════════════════
+
+use "std -> math" from "math"
+
+pub struct Embedder is
+    pub dim: int
+    pub idf: [f64]
+    pub docs: int
+end
+
+;; an embedder with flat IDF (all ones) — fine for a handful of documents
+pub fn new(dim: int) -> Embedder is
+    let mut idf: [f64] = []
+    let mut i: int = 0
+    while i < dim is
+        idf.push(1.0)
+        i += 1
+    end
+    return Embedder { dim: dim, idf: idf, docs: 0 }
+end
+
+;; learn bucket IDF: idf[b] = ln((N + 1) / (df[b] + 1)) + 1
+pub fn fit(texts: [string], dim: int) -> Embedder is
+    let mut df: [f64] = []
+    let mut i: int = 0
+    while i < dim is
+        df.push(0.0)
+        i += 1
+    end
+    for t in texts is
+        let mut seen: [bool] = []
+        i = 0
+        while i < dim is
+            seen.push(false)
+            i += 1
+        end
+        for f in text::features(t) is
+            let b: int = text::hash32(f) % dim
+            if !seen[b] is
+                seen[b] = true
+                df[b] = df[b] + 1.0
+            end
+        end
+    end
+    let n: f64 = texts.len() as f64
+    let mut idf: [f64] = []
+    i = 0
+    while i < dim is
+        idf.push(math::log((n + 1.0) / (df[i] + 1.0)) + 1.0)
+        i += 1
+    end
+    return Embedder { dim: dim, idf: idf, docs: texts.len() }
+end
+
+;; embedding of one text: L2-normalised, `dim` values
+pub fn encode(e: Embedder, text: string) -> [f64] is
+    let mut v: [f64] = text::hashed_vector(text, e.dim)
+    let mut norm: f64 = 0.0
+    let mut i: int = 0
+    while i < e.dim is
+        v[i] = v[i] * e.idf[i]
+        norm = norm + v[i] * v[i]
+        i += 1
+    end
+    if norm > 0.0 is
+        let inv: f64 = 1.0 / math::sqrt(norm)
+        i = 0
+        while i < e.dim is
+            v[i] = v[i] * inv
+            i += 1
+        end
+    end
+    return v
+end
+
+;; embeddings of many texts as a Tensor [n, dim]
+pub fn encode_all(e: Embedder, texts: [string]) -> tensor::Tensor is
+    let mut flat: [f64] = []
+    for t in texts is
+        for x in encode(e, t) is flat.push(x) end
+    end
+    return tensor::from_vec(flat, [texts.len(), e.dim])
+end
+
+pub fn dot(a: [f64], b: [f64]) -> f64 is
+    let n: int = if a.len() < b.len() then a.len() else b.len() end
+    let mut s: f64 = 0.0
+    let mut i: int = 0
+    while i < n is
+        s = s + a[i] * b[i]
+        i += 1
+    end
+    return s
+end
+
+;; cosine similarity of any two vectors (0.0 when one of them is all zeros)
+pub fn cosine(a: [f64], b: [f64]) -> f64 is
+    let na: f64 = math::sqrt(dot(a, a))
+    let nb: f64 = math::sqrt(dot(b, b))
+    if na == 0.0 || nb == 0.0 is return 0.0 end
+    return dot(a, b) / (na * nb)
+end
+
+;; cosine score of `query` against every row of `matrix` (rows are expected to be normalised, as `encode_all` gives)
+pub fn similarities(e: Embedder, query: string, matrix: tensor::Tensor) -> [f64] is
+    let n: int = matrix.shape[0]
+    let q: tensor::Tensor = tensor::from_vec(encode(e, query), [e.dim, 1])
+    let r: tensor::Tensor = tensor::matmul(matrix, q)
+    let mut out: [f64] = []
+    let mut i: int = 0
+    while i < n is
+        out.push(r.data[i])
+        i += 1
+    end
+    return out
+end
+
+;; indices of the `k` largest scores, best first (stable: ties keep their original order)
+pub fn top_k(scores: [f64], k: int) -> [int] is
+    let mut taken: [bool] = []
+    let mut i: int = 0
+    while i < scores.len() is
+        taken.push(false)
+        i += 1
+    end
+    let mut out: [int] = []
+    let mut round: int = 0
+    while round < k && round < scores.len() is
+        let mut best: int = -1
+        i = 0
+        while i < scores.len() is
+            if !taken[i] && (best < 0 || scores[i] > scores[best]) is best = i end
+            i += 1
+        end
+        if best < 0 is break end
+        taken[best] = true
+        out.push(best)
+        round += 1
+    end
+    return out
+end
+
+;; ── persistence (plain text, so an index file keeps matching its embedder) ──
+
+pub fn to_text(e: Embedder) -> string is
+    let mut parts: [string] = []
+    for x in e.idf is parts.push(to_string(tensor::round_to(x, 6))) end
+    return "betterai-embedder 1\n" + to_string(e.dim) + " " + to_string(e.docs) + "\n" + iter_join(parts, ",") + "\n"
+end
+
+pub fn from_text(s: string) -> Embedder is
+    let lines: [string] = s.split("\n")
+    if lines.len() < 3 || lines[0] != "betterai-embedder 1" is
+        panic("betterai: not an embedder file")
+    end
+    let head: [string] = lines[1].split(" ")
+    let mut idf: [f64] = []
+    for tok in lines[2].split(",") is idf.push(conv::str_to_float(tok)) end
+    return Embedder { dim: conv::str_to_int(head[0]), idf: idf, docs: conv::str_to_int(head[1]) }
+end
