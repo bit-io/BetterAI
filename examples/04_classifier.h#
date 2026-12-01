@@ -1,5 +1,5 @@
 using "2026"
-use "bit -> betterai"
+use "bit -> BetterAI"
 
 ;; Three Gaussian blobs, a train/test split, shuffled mini-batches, a cosine
 ;; learning-rate schedule, gradient clipping and an accuracy metric.
