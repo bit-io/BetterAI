@@ -101,6 +101,24 @@ Linear weights are `[in, out]`: `y = x · W + b`.
 `loss_kind` for `train_step`/`evaluate`: `0` mse · `1` cross-entropy (targets are class ids stored as floats) ·
 `2` BCE with logits · `3` L1 · `4` Huber · `5` BCE on probabilities.
 
+### `text` · `embed` · `classifier` (new in 0.2)
+Text features and a ready-made classifier — no model files, no network, deterministic.
+
+* `text::tokenize`, `lower` (Polish/Latin-2 aware), `char_trigrams`, `features`, `hash32`, `hashed_vector(text, dim)`,
+  `sentences`. Feature hashing over words, word bigrams and character trigrams, so inflected languages
+  ("kota" / "kotem") stay close.
+* `embed::fit(texts, dim)` learns a bucket-level IDF; `encode`, `encode_all` (→ `Tensor [n, dim]`), `similarities`,
+  `cosine`, `top_k`, `to_text` / `from_text`. Retrieval-grade embeddings when no neural embedding model is available.
+* `classifier::train(texts, labels, dim, hidden, epochs, lr, seed)` → `predict` (label, confidence, probabilities),
+  `evaluate`, `save` / `load`. One tanh hidden layer, softmax, mini-batch Adam with a cosine LR schedule. The trainer
+  is hand-written (explicit forward/backward on flat arrays, no graph built per step) and does not use `autograd`.
+
+```h#
+let clf = classifier::train(texts, labels, 256, 24, 60, 0.05, 7)
+let p = classifier::predict(clf, "jaka jest pogoda w Krakowie")
+write(p.label + " " + to_string(p.confidence))
+```
+
 ## Examples (`examples/`)
 | file | shows |
 |---|---|
@@ -109,10 +127,10 @@ Linear weights are `[in, out]`: `y = x · W + b`.
 | `03_xor.h#` | `nn::sequential` + `train_step` |
 | `04_classifier.h#` | train/test split, shuffled mini-batches, cosine LR, gradient clipping, saving weights |
 
-Run one with `h# preview examples/03_xor.h#` (the interpreter) after the library is installed, or build it with `bit`.
+Run one with `h# run examples/03_xor.h#` after the library is installed, or build it with `bit`.
 
 ## Tests
-`tests/*.h#` hold 58 `#[test]` functions: every differentiable op is checked against central finite
+`tests/*.h#` hold 82 `#[test]` functions (58 for tensors/autograd/nn/optim/data/utils, 19 for text/embed/classifier, 5 autograd regression tests for large tensors): every differentiable op is checked against central finite
 differences, plus broadcasting, layers, losses, all optimizers (convergence and exact single steps),
 data loading, schedules, clipping and weight (de)serialisation. Run them with `bit test`
 (`[dev-dependencies]` links this directory as `betterai`).
@@ -120,19 +138,26 @@ data loading, schedules, clipping and weight (de)serialisation. Run them with `b
 ## Limits worth knowing
 * **Speed.** Everything is scalar H# code over `f64` arrays and H# copies arrays on write, so this is for learning,
   prototyping and small models (hundreds to a few thousand parameters), not for large networks. XOR trains in
-  seconds under `h# preview`.
+  milliseconds when compiled natively.
 * **Backward pass cost.** The graph is walked recursively; each path to a parameter is visited once. Layer chains
   (the normal case) visit each node once. A hand-written expression that fans one intermediate value out into many
   branches is walked once per branch.
 * `matmul`/`transpose` are 2-D only; use `reshape` for vectors. No convolutions yet.
-* Tested with the H# interpreter (`h# preview`) and the shared type-checker of H# 0.9. The LLVM backend was not available
-  when this was written; the code avoids closures (not implemented there) but has not been compiled with it.
+* Tested with the native H# toolchain (`bit test`, h# 1.0). Fixed in 0.2: `autograd::backward` corrupted memory once
+  gradients had a few hundred values (and so crashed `nn::` training on anything but toy sizes, at random). Cause:
+  `backward_raw` did `acc.push([])`; the native backend boxes a bare `[]` literal pushed into a nested array as a
+  1-byte object (`hs::pack<EmptyArr>`) instead of an array header, so a later `.len()` read heap garbage. Use a typed
+  variable (`let slot: [f64] = []; acc.push(slot)`) whenever you push an empty array into an array of arrays.
+  Regression tests: `tests/autograd_large_test.h#`.
+* H# 2027 quirk worth knowing when you consume this library: a struct type from another library that is written
+  as an explicit annotation in your own function signature can degrade to `any`; use type inference
+  (`let p = classifier::predict(...)`) when you read its fields.
 
 ## Layout
 ```
 Bit.hk        package manifest
 src/lib.h#    entry point (declares the modules)
-src/tensor.h#  autograd.h#  functional.h#  nn.h#  optim.h#  data.h#  utils.h#
+src/tensor.h#  autograd.h#  functional.h#  nn.h#  optim.h#  data.h#  utils.h#  text.h#  embed.h#  classifier.h#
 examples/     tests/     index-entry.json (a ready entry for bit.io's index/repository.json)
 ```
 
