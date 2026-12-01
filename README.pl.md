@@ -52,14 +52,19 @@ LayerNorm, Dropout, `sequential`, `mlp`) · `optim` (SGD+momentum/Nesterov, Adam
 `step_lr`, `exp_lr`, `cosine_lr`, `warmup_lr`) · `data` (Dataset, mini-batche, shuffle, split) ·
 `utils` (accuracy, clip_grad_norm, train_step, zapis/odczyt wag).
 
-Pełny opis API: [README.md](README.md). Przykłady: `examples/`. Testy: `tests/` (58 testów, w tym sprawdzanie każdego
+Pełny opis API: [README.md](README.md). Przykłady: `examples/`. Testy: `tests/` (82 testy, w tym sprawdzanie każdego
 gradientu metodą różnic skończonych) — `bit test`.
+
+## Nowe w 0.2: `text`, `embed`, `classifier`
+Cechy tekstowe i gotowy klasyfikator — bez plików modelu i bez sieci, deterministycznie. `text` (tokenizer UTF-8 przyjazny
+polskiemu, haszowanie cech: słowa, bigramy, trigramy znaków), `embed` (osadzenia z IDF uczonym na korpusie, cosinus,
+`top_k`, zapis do pliku), `classifier` (`train` / `predict` / `save` / `load`: tanh + softmax + Adam z cosinusowym LR).
 
 ## Ograniczenia
 * **Szybkość** — to skalarny kod H# na tablicach `f64`, a H# kopiuje tablice przy zapisie; biblioteka nadaje się do nauki,
   prototypów i małych modeli, nie do dużych sieci.
 * `matmul` i `transpose` tylko dla 2-D; brak konwolucji.
-* Testowane w interpreterze H# (`h# preview`) i we wspólnym type-checkerze H# 0.9. Backendu LLVM nie było pod ręką —
+* Testowane natywnym toolchainem H# (`bit test`, h# 1.0). Naprawione w 0.2: `autograd::backward` uszkadzał pamięć, gdy gradienty miały kilkaset wartości (i losowo wywalał trening `nn::` na czymkolwiek większym niż zabawka). Przyczyna: `backward_raw` robiło `acc.push([])`, a natywny backend pakuje goły literał `[]` wkładany do tablicy tablic jako obiekt 1-bajtowy (`hs::pack<EmptyArr>`) zamiast nagłówka tablicy, więc późniejsze `.len()` czytało śmieci ze sterty. Przy wkładaniu pustej tablicy do tablicy tablic używaj zmiennej z typem (`let slot: [f64] = []; acc.push(slot)`). Testy regresji: `tests/autograd_large_test.h#`. Backendu LLVM nie było pod ręką —
   kod unika closures, ale nie był nim kompilowany.
 
 Licencja: BSD-3.
