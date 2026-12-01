@@ -1,0 +1,202 @@
+using "2026"
+
+;; ══════════════════════════════════════════════════════════════════════════
+;;  BetterAI · text
+;;
+;;  Text → numbers, without a vocabulary file: a Unicode-tolerant tokenizer
+;;  and *feature hashing* (the "hashing trick"). Every text becomes a sparse
+;;  bag of features — words, word bigrams and character trigrams (the last
+;;  ones make inflected languages such as Polish behave: "kota" ~ "kotem") —
+;;  and every feature is mapped to a bucket of a fixed-size vector.
+;;
+;;  All functions are pure and deterministic (no seeds, no global state), so
+;;  vectors computed in one run are comparable with vectors from another.
+;; ══════════════════════════════════════════════════════════════════════════
+
+use "std -> math" from "math"
+
+;; ── bytes & case ────────────────────────────────────────────────────────────
+
+;; letters, digits, '_' and every byte >= 128 (UTF-8 continuation/lead bytes keep "zażółć" in one piece)
+pub fn is_word_byte(b: int) -> bool is
+    if b >= 97 && b <= 122 is return true end
+    if b >= 65 && b <= 90 is return true end
+    if b >= 48 && b <= 57 is return true end
+    if b == 95 || b >= 128 is return true end
+    return false
+end
+
+fn has_high_byte(s: string) -> bool is
+    let n: int = string_len(s)
+    let mut i: int = 0
+    while i < n is
+        if byte_at(s, i) >= 128 is return true end
+        i += 1
+    end
+    return false
+end
+
+;; ASCII + Polish/German/Czech-style capitals (the common Latin-2 letters) → lower case
+pub fn lower(s: string) -> string is
+    let mut out: string = string_to_lower(s)
+    if !has_high_byte(s) is return out end
+    let up: [string] = ["Ą", "Ć", "Ę", "Ł", "Ń", "Ó", "Ś", "Ź", "Ż", "Ä", "Ö", "Ü", "Č", "Š", "Ž", "Á", "É", "Í", "Ú", "Ñ"]
+    let lo: [string] = ["ą", "ć", "ę", "ł", "ń", "ó", "ś", "ź", "ż", "ä", "ö", "ü", "č", "š", "ž", "á", "é", "í", "ú", "ñ"]
+    let mut i: int = 0
+    while i < up.len() is
+        out = string_replace(out, up[i], lo[i])
+        i += 1
+    end
+    return out
+end
+
+;; ── tokenizer ───────────────────────────────────────────────────────────────
+
+;; lower-cased words; tokens of 1 byte are kept only when they are digits
+pub fn tokenize(text: string) -> [string] is
+    let s: string = lower(text)
+    let n: int = string_len(s)
+    let mut out: [string] = []
+    let mut start: int = -1
+    let mut i: int = 0
+    while i <= n is
+        let w: bool = if i < n then is_word_byte(byte_at(s, i)) else false end
+        if w is
+            if start < 0 is start = i end
+        elsif start >= 0 is
+            let tok: string = string_slice(s, start, i)
+            if string_len(tok) > 1 || (byte_at(tok, 0) >= 48 && byte_at(tok, 0) <= 57) is
+                out.push(tok)
+            end
+            start = -1
+        end
+        i += 1
+    end
+    return out
+end
+
+;; ── hashing ─────────────────────────────────────────────────────────────────
+
+;; 32-bit FNV-1a, always in 0 ..= 4294967295
+pub fn hash32(s: string) -> int is
+    let n: int = string_len(s)
+    let mut h: int = 2166136261
+    let mut i: int = 0
+    while i < n is
+        h = h ^ byte_at(s, i)
+        h = (h * 16777619) % 4294967296
+        i += 1
+    end
+    return h
+end
+
+;; character trigrams of "^word$" (UTF-8 aware: a multi-byte letter is never cut in half)
+pub fn char_trigrams(tok: string) -> [string] is
+    let w: string = "^" + tok + "$"
+    let n: int = string_len(w)
+    let mut starts: [int] = []
+    let mut i: int = 0
+    while i < n is
+        let b: int = byte_at(w, i)
+        if b < 128 || b >= 192 is starts.push(i) end
+        i += 1
+    end
+    let mut out: [string] = []
+    let mut k: int = 0
+    while k + 3 <= starts.len() is
+        let e: int = if k + 3 < starts.len() then starts[k + 3] else n end
+        out.push(string_slice(w, starts[k], e))
+        k += 1
+    end
+    return out
+end
+
+;; the feature strings of a text: `w:` words, `b:` bigrams, `c:` character trigrams
+pub fn features(text: string) -> [string] is
+    let toks: [string] = tokenize(text)
+    let mut out: [string] = []
+    let mut i: int = 0
+    while i < toks.len() is
+        out.push("w:" + toks[i])
+        if i + 1 < toks.len() is out.push("b:" + toks[i] + " " + toks[i + 1]) end
+        if string_len(toks[i]) > 3 is
+            for g in char_trigrams(toks[i]) is out.push("c:" + g) end
+        end
+        i += 1
+    end
+    return out
+end
+
+;; bucket of a feature in a vector of `dim` slots
+pub fn bucket(feature: string, dim: int) -> int is
+    return hash32(feature) % dim
+end
+
+;; sign (+1.0 / -1.0) of a feature — makes collisions cancel out on average instead of piling up
+pub fn sign(feature: string) -> f64 is
+    let h: int = hash32(feature)
+    if (h / 65536) % 2 == 0 is return 1.0 end
+    return -1.0
+end
+
+;; Signed feature hashing with sub-linear term frequency (1 + ln tf) and L2 normalisation.
+pub fn hashed_vector(text: string, dim: int) -> [f64] is
+    let mut counts: [f64] = []
+    let mut i: int = 0
+    while i < dim is
+        counts.push(0.0)
+        i += 1
+    end
+    for f in features(text) is
+        let b: int = hash32(f) % dim
+        let sg: f64 = sign(f)
+        counts[b] = counts[b] + sg
+    end
+    let mut norm: f64 = 0.0
+    i = 0
+    while i < dim is
+        let c: f64 = counts[i]
+        if c > 0.0 is
+            counts[i] = 1.0 + math::log(c)
+        elsif c < 0.0 is
+            counts[i] = -(1.0 + math::log(-c))
+        end
+        norm = norm + counts[i] * counts[i]
+        i += 1
+    end
+    if norm > 0.0 is
+        let inv: f64 = 1.0 / math::sqrt(norm)
+        i = 0
+        while i < dim is
+            counts[i] = counts[i] * inv
+            i += 1
+        end
+    end
+    return counts
+end
+
+;; split a long text into sentences (., !, ?, newline) — used by extractive summarisation
+pub fn sentences(text: string) -> [string] is
+    let n: int = string_len(text)
+    let mut out: [string] = []
+    let mut start: int = 0
+    let mut i: int = 0
+    while i < n is
+        let b: int = byte_at(text, i)
+        let is_end: bool = b == 46 || b == 33 || b == 63 || b == 10
+        if is_end is
+            let nxt: int = if i + 1 < n then byte_at(text, i + 1) else 32 end
+            if nxt == 32 || nxt == 10 || i + 1 >= n || b == 10 is
+                let s: string = string_trim(string_slice(text, start, i + 1))
+                if string_len(s) > 2 is out.push(s) end
+                start = i + 1
+            end
+        end
+        i += 1
+    end
+    if start < n is
+        let tail: string = string_trim(string_slice(text, start, n))
+        if string_len(tail) > 2 is out.push(tail) end
+    end
+    return out
+end
