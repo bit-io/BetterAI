@@ -161,4 +161,4 @@ src/tensor.h#  autograd.h#  functional.h#  nn.h#  optim.h#  data.h#  utils.h#  t
 examples/     tests/     index-entry.json (a ready entry for bit.io's index/repository.json)
 ```
 
-License: MIT.
+License: BSD-3.
