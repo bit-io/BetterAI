@@ -14,6 +14,9 @@ using "2026"
 ;;   optim       SGD / Adam / AdamW / RMSprop / Adagrad + learning-rate schedules
 ;;   data        Dataset, mini-batching, shuffling, train/test split
 ;;   utils       metrics, gradient clipping, train_step, save / load of weights
+;;   text        tokenizer + feature hashing (Polish-friendly: UTF-8 aware, char trigrams)
+;;   embed       dependency-free dense embeddings with learned IDF, cosine, top-k
+;;   classifier  text classifier (hashed features + MLP): train / predict / save / load
 ;;
 ;; See README.md for the design notes (H# has value semantics, so tensors are
 ;; immutable and optimizers return the updated model instead of mutating it).
@@ -25,7 +28,10 @@ mod nn
 mod optim
 mod data
 mod utils
+mod text
+mod embed
+mod classifier
 
 pub fn version() -> string is
-    return "0.1.0"
+    return "0.2.0"
 end
