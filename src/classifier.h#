@@ -1,0 +1,354 @@
+using "2026"
+
+;; ══════════════════════════════════════════════════════════════════════════
+;;  BetterAI · classifier
+;;
+;;  A ready-made text classifier: hashed IDF features (see `embed`) feeding a
+;;  one-hidden-layer MLP (tanh → softmax) trained with mini-batch Adam and a
+;;  cosine learning-rate schedule. Meant for intent detection, routing,
+;;  tagging, language/topic guessing — a handful of labels, a few hundred
+;;  examples.
+;;
+;;  The trainer is hand-written (explicit forward / backward on flat arrays)
+;;  instead of going through `autograd`, so no graph is built per step.
+;;
+;;      let clf = classifier::train(texts, labels, 256, 24, 40, 0.03, 7)
+;;      let p   = classifier::predict(clf, "jaka jest pogoda w Krakowie")
+;;      write(p.label + " " + to_string(p.confidence))
+;;      classifier::save("intent.model", clf)         ;; and classifier::load(path)
+;; ══════════════════════════════════════════════════════════════════════════
+
+use "std -> math" from "math"
+
+;; parameters live in ONE flat array: [ W1 (dim×hidden) | b1 (hidden) | W2 (hidden×classes) | b2 (classes) ]
+pub struct TextClassifier is
+    pub labels: [string]
+    pub dim: int
+    pub hidden: int
+    pub emb: embed::Embedder
+    pub theta: [f64]
+    pub train_accuracy: f64
+end
+
+pub struct Prediction is
+    pub label: string
+    pub index: int
+    pub confidence: f64
+    pub probs: [f64]
+end
+
+;; distinct labels in order of first appearance
+pub fn label_set(labels: [string]) -> [string] is
+    let mut out: [string] = []
+    for l in labels is
+        let mut found: bool = false
+        for o in out is
+            if o == l is found = true end
+        end
+        if !found is out.push(l) end
+    end
+    return out
+end
+
+pub fn label_index(classes: [string], label: string) -> int is
+    let mut i: int = 0
+    while i < classes.len() is
+        if classes[i] == label is return i end
+        i += 1
+    end
+    return -1
+end
+
+fn param_count(dim: int, hidden: int, classes: int) -> int is
+    return dim * hidden + hidden + hidden * classes + classes
+end
+
+;; deterministic pseudo-random number in [0, 1) — a 31-bit LCG, state passed explicitly
+fn lcg(state: int) -> int is
+    return (state * 1103515245 + 12345) % 2147483648
+end
+
+fn init_theta(dim: int, hidden: int, classes: int, seed: int) -> [f64] is
+    let n: int = param_count(dim, hidden, classes)
+    let mut t: [f64] = []
+    let b1: f64 = math::sqrt(6.0 / ((dim + hidden) as f64))
+    let b2: f64 = math::sqrt(6.0 / ((hidden + classes) as f64))
+    let w1_end: int = dim * hidden
+    let b1_end: int = w1_end + hidden
+    let w2_end: int = b1_end + hidden * classes
+    let mut s: int = lcg(seed * 7919 + 17)
+    let mut i: int = 0
+    while i < n is
+        s = lcg(s)
+        let u: f64 = (s as f64) / 2147483648.0
+        if i < w1_end is
+            t.push((u * 2.0 - 1.0) * b1)
+        elsif i >= b1_end && i < w2_end is
+            t.push((u * 2.0 - 1.0) * b2)
+        else is
+            t.push(0.0)
+        end
+        i += 1
+    end
+    return t
+end
+
+;; softmax over logits, numerically stable
+fn softmax_list(z: [f64]) -> [f64] is
+    let mut mx: f64 = z[0]
+    for v in z is
+        if v > mx is mx = v end
+    end
+    let mut out: [f64] = []
+    let mut sum: f64 = 0.0
+    for v in z is
+        let e: f64 = math::exp(v - mx)
+        out.push(e)
+        sum = sum + e
+    end
+    let mut i: int = 0
+    while i < out.len() is
+        out[i] = out[i] / sum
+        i += 1
+    end
+    return out
+end
+
+;; forward pass for one input: returns [h (hidden values) | p (class probabilities)]
+fn forward(theta: [f64], x: [f64], dim: int, hidden: int, classes: int) -> [f64] is
+    let w1_end: int = dim * hidden
+    let b1_end: int = w1_end + hidden
+    let w2_end: int = b1_end + hidden * classes
+    let mut h: [f64] = []
+    let mut j: int = 0
+    while j < hidden is
+        let mut a: f64 = theta[w1_end + j]
+        let mut i: int = 0
+        while i < dim is
+            let xv: f64 = x[i]
+            if xv != 0.0 is a = a + xv * theta[i * hidden + j] end
+            i += 1
+        end
+        h.push(tensor::tanh_f(a))
+        j += 1
+    end
+    let mut z: [f64] = []
+    let mut c: int = 0
+    while c < classes is
+        let mut a: f64 = theta[w2_end + c]
+        j = 0
+        while j < hidden is
+            a = a + h[j] * theta[b1_end + j * classes + c]
+            j += 1
+        end
+        z.push(a)
+        c += 1
+    end
+    let p: [f64] = softmax_list(z)
+    let mut out: [f64] = h
+    for v in p is out.push(v) end
+    return out
+end
+
+;; one Adam step over a mini-batch; returns [theta | m | v] concatenated (value semantics: no in-place sharing)
+fn batch_gradient(theta: [f64], xs: [[f64]], ys: [int], idx: [int], dim: int, hidden: int, classes: int) -> [f64] is
+    let n: int = param_count(dim, hidden, classes)
+    let w1_end: int = dim * hidden
+    let b1_end: int = w1_end + hidden
+    let w2_end: int = b1_end + hidden * classes
+    let mut g: [f64] = []
+    let mut i: int = 0
+    while i < n is
+        g.push(0.0)
+        i += 1
+    end
+    let scale: f64 = 1.0 / (idx.len() as f64)
+    for r in idx is
+        let x: [f64] = xs[r]
+        let fw: [f64] = forward(theta, x, dim, hidden, classes)
+        let mut dz: [f64] = []
+        let mut c: int = 0
+        while c < classes is
+            let p: f64 = fw[hidden + c]
+            dz.push((if c == ys[r] then p - 1.0 else p end) * scale)
+            c += 1
+        end
+        let mut j: int = 0
+        while j < hidden is
+            let hj: f64 = fw[j]
+            let mut dh: f64 = 0.0
+            c = 0
+            while c < classes is
+                g[b1_end + j * classes + c] = g[b1_end + j * classes + c] + hj * dz[c]
+                dh = dh + dz[c] * theta[b1_end + j * classes + c]
+                c += 1
+            end
+            let dpre: f64 = dh * (1.0 - hj * hj)
+            g[w1_end + j] = g[w1_end + j] + dpre
+            i = 0
+            while i < dim is
+                let xv: f64 = x[i]
+                if xv != 0.0 is g[i * hidden + j] = g[i * hidden + j] + xv * dpre end
+                i += 1
+            end
+            j += 1
+        end
+        c = 0
+        while c < classes is
+            g[w2_end + c] = g[w2_end + c] + dz[c]
+            c += 1
+        end
+    end
+    return g
+end
+
+;; deterministic Fisher-Yates permutation of 0..n-1
+fn permutation(n: int, seed: int) -> [int] is
+    let mut p: [int] = []
+    let mut i: int = 0
+    while i < n is
+        p.push(i)
+        i += 1
+    end
+    let mut s: int = lcg(seed * 104729 + 3)
+    i = n - 1
+    while i > 0 is
+        s = lcg(s)
+        let j: int = s % (i + 1)
+        let tmp: int = p[i]
+        p[i] = p[j]
+        p[j] = tmp
+        i -= 1
+    end
+    return p
+end
+
+;; Train from scratch. `texts[i]` has class `labels[i]`. Deterministic for a given `seed`.
+pub fn train(texts: [string], labels: [string], dim: int, hidden: int, epochs: int, lr: f64, seed: int) -> TextClassifier is
+    if texts.len() != labels.len() || texts.len() == 0 is
+        panic("betterai: classifier::train needs the same, non-zero number of texts and labels")
+    end
+    let classes: [string] = label_set(labels)
+    let k: int = classes.len()
+    let emb: embed::Embedder = embed::fit(texts, dim)
+    let mut xs: [[f64]] = []
+    let mut ys: [int] = []
+    let mut r: int = 0
+    while r < texts.len() is
+        xs.push(embed::encode(emb, texts[r]))
+        ys.push(label_index(classes, labels[r]))
+        r += 1
+    end
+    let n: int = param_count(dim, hidden, k)
+    let mut theta: [f64] = init_theta(dim, hidden, k, seed)
+    let mut m: [f64] = []
+    let mut v: [f64] = []
+    let mut i: int = 0
+    while i < n is
+        m.push(0.0)
+        v.push(0.0)
+        i += 1
+    end
+    let bs: int = 16
+    let mut t: int = 0
+    let mut epoch: int = 0
+    while epoch < epochs is
+        let cur_lr: f64 = lr * (0.05 + 0.95 * 0.5 * (1.0 + math::cos(3.141592653589793 * (epoch as f64) / (epochs as f64))))
+        let perm: [int] = permutation(texts.len(), seed + epoch)
+        let mut start: int = 0
+        while start < texts.len() is
+            let mut idx: [int] = []
+            let mut q: int = start
+            while q < texts.len() && q < start + bs is
+                idx.push(perm[q])
+                q += 1
+            end
+            let g: [f64] = batch_gradient(theta, xs, ys, idx, dim, hidden, k)
+            t += 1
+            let c1: f64 = 1.0 - math::pow(0.9, t as f64)
+            let c2: f64 = 1.0 - math::pow(0.999, t as f64)
+            i = 0
+            while i < n is
+                m[i] = 0.9 * m[i] + 0.1 * g[i]
+                v[i] = 0.999 * v[i] + 0.001 * g[i] * g[i]
+                theta[i] = theta[i] - cur_lr * (m[i] / c1) / (math::sqrt(v[i] / c2) + 0.00000001)
+                i += 1
+            end
+            start += bs
+        end
+        epoch += 1
+    end
+    let mut ok: int = 0
+    r = 0
+    while r < texts.len() is
+        let fw: [f64] = forward(theta, xs[r], dim, hidden, k)
+        let mut best: int = 0
+        let mut c: int = 1
+        while c < k is
+            if fw[hidden + c] > fw[hidden + best] is best = c end
+            c += 1
+        end
+        if best == ys[r] is ok += 1 end
+        r += 1
+    end
+    return TextClassifier { labels: classes, dim: dim, hidden: hidden, emb: emb, theta: theta, train_accuracy: (ok as f64) / (texts.len() as f64) }
+end
+
+;; class probabilities for one text
+pub fn predict(c: TextClassifier, text: string) -> Prediction is
+    let k: int = c.labels.len()
+    let fw: [f64] = forward(c.theta, embed::encode(c.emb, text), c.dim, c.hidden, k)
+    let mut probs: [f64] = []
+    let mut best: int = 0
+    let mut i: int = 0
+    while i < k is
+        probs.push(fw[c.hidden + i])
+        if fw[c.hidden + i] > fw[c.hidden + best] is best = i end
+        i += 1
+    end
+    return Prediction { label: c.labels[best], index: best, confidence: probs[best], probs: probs }
+end
+
+;; fraction of (texts, labels) predicted correctly
+pub fn evaluate(c: TextClassifier, texts: [string], labels: [string]) -> f64 is
+    if texts.len() == 0 is return 0.0 end
+    let mut ok: int = 0
+    let mut i: int = 0
+    while i < texts.len() is
+        if predict(c, texts[i]).label == labels[i] is ok += 1 end
+        i += 1
+    end
+    return (ok as f64) / (texts.len() as f64)
+end
+
+;; ── persistence (plain text) ────────────────────────────────────────────────
+
+pub fn to_text(c: TextClassifier) -> string is
+    let mut parts: [string] = []
+    for x in c.theta is parts.push(to_string(x)) end
+    return "betterai-classifier 2\n" + iter_join(c.labels, "|") + "\n" + to_string(c.dim) + " " + to_string(c.hidden) + "\n" + embed::to_text(c.emb) + "@@@\n" + iter_join(parts, ",") + "\n"
+end
+
+pub fn from_text(s: string) -> TextClassifier is
+    let parts: [string] = s.split("@@@\n")
+    if parts.len() != 2 is panic("betterai: not a classifier file") end
+    let head: [string] = parts[0].split("\n")
+    if head[0] != "betterai-classifier 2" is panic("betterai: not a classifier file") end
+    let classes: [string] = head[1].split("|")
+    let dims: [string] = head[2].split(" ")
+    let emb: embed::Embedder = embed::from_text(iter_join([head[3], head[4], head[5]], "\n") + "\n")
+    let mut theta: [f64] = []
+    for tok in string_trim(parts[1]).split(",") is theta.push(conv::str_to_float(tok)) end
+    let dim: int = conv::str_to_int(dims[0])
+    let hidden: int = conv::str_to_int(dims[1])
+    if theta.len() != param_count(dim, hidden, classes.len()) is panic("betterai: classifier file is corrupted") end
+    return TextClassifier { labels: classes, dim: dim, hidden: hidden, emb: emb, theta: theta, train_accuracy: 0.0 }
+end
+
+pub fn save(path: string, c: TextClassifier) is
+    fs::write(path, to_text(c))
+end
+
+pub fn load(path: string) -> TextClassifier is
+    return from_text(fs::read(path))
+end
